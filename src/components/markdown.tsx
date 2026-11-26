@@ -2,9 +2,10 @@ import * as Clipboard from 'expo-clipboard';
 import { SymbolView } from 'expo-symbols';
 import * as WebBrowser from 'expo-web-browser';
 import { memo, useMemo, useState, type ReactNode } from 'react';
-import { Alert, Linking, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Alert, Linking, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
 import { parseMarkdown, plain, type Block, type Inline } from '@/ara/markdown';
+import { copyText } from '@/components/copy-sheet';
 import { isNeedBlock, NeedCard } from '@/components/need-card';
 import { Press, T } from '@/components/ui';
 import { Colors, Fonts, Radius, Type } from '@/constants/theme';
@@ -54,12 +55,17 @@ function renderInline(nodes: Inline[], keyPrefix = ''): ReactNode[] {
 const TEXT_LANGS = ['', 'text', 'txt', 'msg', 'md', 'markdown', 'текст'];
 const isTextBlock = (lang: string, value: string) => TEXT_LANGS.includes(lang.toLowerCase()) && /[а-яё]/i.test(value);
 
-function TextBlock({ value }: { value: string }) {
+function useCopy(value: string) {
   const [copied, setCopied] = useState(false);
-  const copy = () => Clipboard.setStringAsync(value).then(() => { haptic.success(); setCopied(true); setTimeout(() => setCopied(false), 1500); });
+  const copy = () => copyText(value).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1500); });
+  return [copied, copy] as const;
+}
+
+function TextBlock({ value }: { value: string }) {
+  const [copied, copy] = useCopy(value);
   return (
     <View style={styles.textCard}>
-      <T selectable>{value}</T>
+      <Pressable onLongPress={copy} delayLongPress={380}><T>{value}</T></Pressable>
       <Press onPress={copy} feedback="tap" style={styles.copyText} accessibilityLabel="Скопировать текст">
         <SymbolView name={copied ? 'checkmark' : 'doc.on.doc'} size={14} tintColor={Colors.text} weight="semibold" />
         <T v="footnote" weight="600">{copied ? 'Скопировано' : 'Скопировать текст'}</T>
@@ -69,21 +75,22 @@ function TextBlock({ value }: { value: string }) {
 }
 
 function CodeBlock({ lang, value }: { lang: string; value: string }) {
+  const [copied, copy] = useCopy(value);
   if (isTextBlock(lang, value)) return <TextBlock value={value} />;
+  // the whole block goes to the clipboard: the button in its header or a long press on the code
   return (
     <View style={styles.code}>
       <View style={styles.codeHeader}>
         <T v="caption" color={Colors.textTertiary}>{lang || 'код'}</T>
-        <Press
-          feedback="none"
-          accessibilityLabel="Скопировать код"
-          hitSlop={10}
-          onPress={() => Clipboard.setStringAsync(value).then(() => haptic.success())}>
-          <SymbolView name="doc.on.doc" size={14} tintColor={Colors.textSecondary} />
+        <Press feedback="none" accessibilityLabel="Скопировать код" hitSlop={10} onPress={copy} style={styles.codeCopy}>
+          <SymbolView name={copied ? 'checkmark' : 'doc.on.doc'} size={13} tintColor={Colors.textSecondary} />
+          <T v="caption" color={Colors.textSecondary}>{copied ? 'Скопировано' : 'Скопировать'}</T>
         </Press>
       </View>
       <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.codeScroll}>
-        <Text selectable style={styles.codeText} maxFontSizeMultiplier={1.4}>{value}</Text>
+        <Pressable onLongPress={copy} delayLongPress={380} accessibilityHint="Долгое нажатие: скопировать код">
+          <Text style={styles.codeText} maxFontSizeMultiplier={1.4}>{value}</Text>
+        </Pressable>
       </ScrollView>
     </View>
   );
@@ -118,8 +125,7 @@ function Table({ block }: { block: Extract<Block, { t: 'table' }> }) {
                   v={ri === 0 ? 'caption' : 'subhead'}
                   color={ri === 0 ? Colors.textSecondary : Colors.text}
                   weight={ri === 0 ? '600' : undefined}
-                  style={{ textAlign: block.align[ci] }}
-                  selectable>
+                  style={{ textAlign: block.align[ci] }}>
                   {renderInline(cell)}
                 </T>
               </View>
@@ -138,7 +144,7 @@ function Blocks({ blocks, depth = 0 }: { blocks: Block[]; depth?: number }) {
         const first = i === 0;
         switch (block.t) {
           case 'p':
-            return <T key={i} selectable style={!first && styles.gap}>{renderInline(block.c)}</T>;
+            return <T key={i} style={!first && styles.gap}>{renderInline(block.c)}</T>;
           case 'h':
             return (
               <T key={i} v={block.level <= 1 ? 'title' : block.level === 2 ? 'headline' : 'body'} weight="700" style={!first && styles.headingGap}>
@@ -176,7 +182,7 @@ function Blocks({ blocks, depth = 0 }: { blocks: Block[]; depth?: number }) {
                       )}
                     </View>
                     <View style={styles.listBody}>
-                      <T selectable style={item.checked && styles.done}>{renderInline(item.c)}</T>
+                      <T style={item.checked && styles.done}>{renderInline(item.c)}</T>
                       {item.children.length ? <Blocks blocks={item.children} depth={depth + 1} /> : null}
                     </View>
                   </View>
@@ -240,6 +246,7 @@ const styles = StyleSheet.create({
   textCard: { padding: 12, gap: 10, borderRadius: Radius.md, borderWidth: StyleSheet.hairlineWidth, borderColor: Colors.hairline, backgroundColor: Colors.card },
   copyText: { alignSelf: 'flex-start', flexDirection: 'row', alignItems: 'center', gap: 6, height: 34, paddingHorizontal: 12, borderRadius: 8, backgroundColor: Colors.cardPressed },
   codeScroll: { paddingHorizontal: 12, paddingVertical: 10 },
+  codeCopy: { flexDirection: 'row', alignItems: 'center', gap: 5 },
   codeText: { fontFamily: Fonts.mono, fontSize: 13, lineHeight: 19, color: '#d7d9e0' },
   hr: { height: StyleSheet.hairlineWidth, backgroundColor: Colors.hairline, marginVertical: 14 },
   quote: { borderLeftWidth: 3, borderLeftColor: Colors.hairline, paddingLeft: 12 },

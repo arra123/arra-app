@@ -1,4 +1,4 @@
-import { router, useLocalSearchParams } from 'expo-router';
+import { router, useLocalSearchParams, type ErrorBoundaryProps } from 'expo-router';
 import { SymbolView } from 'expo-symbols';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, ScrollView, StyleSheet, TextInput, useWindowDimensions, View } from 'react-native';
@@ -58,7 +58,7 @@ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 function messageKeys(messages: TranscriptMessage[]) {
   const seen = new Map<string, number>();
   return messages.map((m) => {
-    const head = m.role === 'steps' ? m.items[0]?.text || '' : m.text;
+    const head = String((m.role === 'steps' ? m.items?.[0]?.text : m.text) || '');
     const base = `${m.role}:${head.slice(0, 32)}`;
     const n = seen.get(base) || 0;
     seen.set(base, n + 1);
@@ -556,7 +556,32 @@ function ClosedBar({ onHeight, onNew }: { onHeight: (h: number) => void; onNew?:
   );
 }
 
+/**
+ * Whatever the computer sends, the dialog must not close the app (a render error
+ * in a release build is a crash): the screen offers to try again or go back.
+ */
+export function ErrorBoundary({ retry }: ErrorBoundaryProps) {
+  const insets = useSafeAreaInsets();
+  return (
+    <View style={[styles.crashed, { paddingTop: insets.top + 40, paddingBottom: insets.bottom + 24 }]}>
+      <SymbolView name="exclamationmark.bubble" size={34} tintColor={Colors.textSecondary} />
+      <T v="headline" weight="600" style={{ textAlign: 'center' }}>Диалог не открылся</T>
+      <View style={styles.crashedButtons}>
+        <Press onPress={() => retry()} style={styles.closedButton} accessibilityRole="button" accessibilityLabel="Повторить">
+          <T v="footnote" weight="600" color={Colors.background}>Повторить</T>
+        </Press>
+        <Press onPress={() => (router.canGoBack() ? router.back() : router.replace('/'))} style={styles.crashedBack} accessibilityRole="button" accessibilityLabel="Назад">
+          <T v="footnote" weight="600">Назад</T>
+        </Press>
+      </View>
+    </View>
+  );
+}
+
 const styles = StyleSheet.create({
+  crashed: { flex: 1, backgroundColor: Colors.background, alignItems: 'center', justifyContent: 'center', gap: 14, paddingHorizontal: 32 },
+  crashedButtons: { flexDirection: 'row', gap: 10, marginTop: 6 },
+  crashedBack: { paddingHorizontal: 12, height: 32, borderRadius: 16, backgroundColor: Colors.card, alignItems: 'center', justifyContent: 'center' },
   menuButton: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
   title: { flexDirection: 'row', alignItems: 'center', gap: 9 },
   subtitle: { flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 1, minWidth: 0 },

@@ -267,3 +267,30 @@ export function parseInline(text: string): Inline[] {
 export function plain(inlines: Inline[]): string {
   return inlines.map((node) => (node.t === 'text' || node.t === 'code' ? node.v : plain(node.c))).join('');
 }
+
+/** The whole message as plain text for the clipboard: no ** and backticks, lists keep their markers. */
+export function markdownToPlain(source: string): string {
+  const out = (blocks: Block[], indent = ''): string[] => blocks.flatMap((block): string[] => {
+    switch (block.t) {
+      case 'p':
+      case 'h':
+        return [indent + plain(block.c).replace(/\n/g, '\n' + indent)];
+      case 'code':
+        return [block.v];
+      case 'hr':
+        return ['———'];
+      case 'quote':
+        return out(block.c, indent + '> ');
+      case 'table':
+        return [[block.head, ...block.rows].map((row) => indent + row.map(plain).join(' | ')).join('\n')];
+      case 'list':
+        return [block.items.map((item, i) => {
+          const mark = item.checked !== undefined ? (item.checked ? '☑' : '☐') : block.ordered ? `${block.start + i}.` : '•';
+          return [`${indent}${mark} ${plain(item.c)}`, ...out(item.children, indent + '   ')].join('\n');
+        }).join('\n')];
+      default:
+        return [];
+    }
+  });
+  return out(parseMarkdown(source.trim())).join('\n\n').replace(/\n{3,}/g, '\n\n').trim();
+}

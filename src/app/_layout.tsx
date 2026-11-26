@@ -1,5 +1,5 @@
-import { Platform } from 'react-native';
-import { DarkTheme, Stack, ThemeProvider } from 'expo-router';
+import { Platform, Pressable, Text, View } from 'react-native';
+import { DarkTheme, Stack, ThemeProvider, type ErrorBoundaryProps } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import * as Updates from 'expo-updates';
 import { useEffect } from 'react';
@@ -13,6 +13,18 @@ import { ForegroundNoticeStrip } from '@/components/foreground-notice';
 import { startOutbox } from '@/ara/outbox';
 import { DictationProvider } from '@/lib/dictation';
 import { AuthProvider, useAuth } from '@/lib/auth';
+
+/** Last line of defence: an error anywhere shows this instead of closing the app. */
+export function ErrorBoundary({ retry }: ErrorBoundaryProps) {
+  return (
+    <View style={{ flex: 1, backgroundColor: Colors.background, alignItems: 'center', justifyContent: 'center', gap: 16, padding: 32 }}>
+      <Text style={{ color: Colors.text, fontSize: 17, fontWeight: '600', textAlign: 'center' }}>Что-то пошло не так</Text>
+      <Pressable onPress={() => retry()} accessibilityRole="button" style={{ paddingHorizontal: 16, height: 36, borderRadius: 18, backgroundColor: Colors.text, justifyContent: 'center' }}>
+        <Text style={{ color: Colors.background, fontWeight: '600' }}>Повторить</Text>
+      </Pressable>
+    </View>
+  );
+}
 
 const theme = {
   ...DarkTheme,

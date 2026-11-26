@@ -1,5 +1,5 @@
 import { SymbolView } from 'expo-symbols';
-import { memo, useEffect, useState, type ReactNode } from 'react';
+import { Component, memo, useEffect, useState, type ReactNode } from 'react';
 import { StyleSheet, View } from 'react-native';
 import Animated, {
   Easing,
@@ -19,6 +19,8 @@ import { messageTime, stepIcon, tookLabel } from '@/ara/format';
 import type { OutboxState } from '@/ara/outbox';
 import type { FileScope, PlanItem, StepItem, TranscriptMessage } from '@/ara/types';
 import { attachmentName, isImageAttachment, isVideoAttachment, localPhotoUri } from '@/ara/upload';
+import { markdownToPlain } from '@/ara/markdown';
+import { Copyable } from '@/components/copy-sheet';
 import { Markdown } from '@/components/markdown';
 import { LocalImage, LocalVideo, RemoteImage, RemoteVideo } from '@/components/media';
 import { Chip, Press, T } from '@/components/ui';
@@ -213,6 +215,18 @@ function UploadRing({ progress, failed }: { progress: number; failed?: boolean }
   );
 }
 
+/** Why an upload failed, in a few words under the bubble (the full text is in the button's label). */
+export function failReason(error?: string) {
+  const e = String(error || '');
+  if (!e) return '';
+  if (/\b401\b|войти|токен|авториз/i.test(e)) return 'нужно войти заново';
+  if (/\b413\b|большой|too large/i.test(e)) return 'файл слишком большой';
+  if (/компьютер|не принял|не в сети|offline|ПК/i.test(e)) return 'компьютер не принял файл';
+  if (/зависла|нет связи|network|internet|connection|соединени/i.test(e)) return 'нет связи с сервером';
+  if (/не отвечает|timed? ?out|долго/i.test(e)) return 'сервер не отвечает';
+  return e.length > 60 ? `${e.slice(0, 57)}…` : e;
+}
+
 export type Outgoing = {
   state: OutboxState;
   /** 0..1 на каждое фото */
@@ -273,13 +287,15 @@ export function UserBubble({ text, images = [], videos = [], localImages = [], s
               <T v="caption">Правка · {review.label}</T>
             </View>
           ))}</View> : null}
-          {presentation.text ? <View style={count ? styles.userTextWithMedia : undefined}><T selectable>{presentation.text}</T></View> : null}
+          {presentation.text ? <Copyable text={presentation.text} style={count ? styles.userTextWithMedia : undefined}><T>{presentation.text}</T></Copyable> : null}
         </View>
       ) : null}
       {outgoing?.state === 'failed' ? (
         <View style={styles.failedRow}>
           <SymbolView name="exclamationmark.circle.fill" size={14} tintColor={Colors.danger} />
-          <T v="caption" color={Colors.danger} numberOfLines={2} style={{ flexShrink: 1 }}>Не отправлено</T>
+          <T v="caption" color={Colors.danger} numberOfLines={2} style={{ flexShrink: 1 }}>
+            {['Не отправлено', failReason(outgoing.error)].filter(Boolean).join(' · ')}
+          </T>
           <Press onPress={outgoing.onRetry} style={styles.failedButton} accessibilityRole="button" accessibilityLabel={`Повторить отправку${outgoing.error ? `: ${outgoing.error}` : ''}`}>
             <SymbolView name="arrow.clockwise" size={12} tintColor={Colors.text} weight="semibold" />
             <T v="caption" weight="600">Повторить</T>
@@ -310,7 +326,7 @@ export function AssistantMessage({ text, images = [], videos = [], sites = [], s
 }) {
   return (
     <View style={styles.assistant}>
-      {text ? <Markdown text={text} /> : null}
+      {text ? <Copyable text={plainOf(text)}><Markdown text={text} /></Copyable> : null}
       {images.length ? <MediaRow>{images.map((p) => <RemoteImage key={p} path={p} scope={scope} />)}</MediaRow> : null}
       {videos.map((p) => <View key={p} style={styles.mediaBlock}><RemoteVideo path={p} scope={scope} /></View>)}
       {sites.length ? (
@@ -328,6 +344,39 @@ export function AssistantMessage({ text, images = [], videos = [], sites = [], s
   );
 }
 
+/** Copy text of an answer: Markdown without its marks (falls back to the raw text). */
+function plainOf(text: string) {
+  try {
+    return markdownToPlain(text) || text;
+  } catch {
+    return text;
+  }
+}
+
+/**
+ * One broken row must not take the dialog down: a render error in a release build
+ * closes the whole app. The row falls back to its plain text (or disappears).
+ */
+class RowBoundary extends Component<{ message: unknown; children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  componentDidCatch(error: unknown) {
+    console.warn('Arra: a transcript row failed to render', error);
+  }
+  componentDidUpdate(prev: { message: unknown }) {
+    // fresh data for this row: try the real rendering again
+    if (this.state.failed && prev.message !== this.props.message) this.setState({ failed: false });
+  }
+  render() {
+    if (!this.state.failed) return this.props.children;
+    const raw = (this.props.message as { text?: unknown } | null)?.text;
+    const text = typeof raw === 'string' ? raw.slice(0, 20_000) : '';
+    return text ? <Copyable text={text}><T v="subhead" color={Colors.textSecondary}>{text}</T></Copyable> : null;
+  }
+}
+
 /** Одна запись переписки агента; новые въезжают снизу. */
 export const TranscriptRow = memo(function TranscriptRow({ message, scope, animate }: {
   message: TranscriptMessage;
@@ -337,6 +386,7 @@ export const TranscriptRow = memo(function TranscriptRow({ message, scope, anima
   const entering = animate ? FadeInDown.duration(240).easing(Easing.out(Easing.cubic)) : undefined;
   return (
     <Animated.View entering={entering} style={styles.row}>
+      <RowBoundary message={message}>
       {message.role === 'user' ? (
         <UserBubble text={message.text} images={message.images} videos={message.videos} scope={scope} time={messageTime(message.ts)} />
       ) : message.role === 'assistant' ? (
@@ -352,9 +402,13 @@ export const TranscriptRow = memo(function TranscriptRow({ message, scope, anima
             </T>
           ) : null}
         />
-      ) : (
+      ) : message.role === 'steps' && Array.isArray(message.items) ? (
         <StepsRow items={message.items} more={message.more} />
-      )}
+      ) : (message as { text?: unknown }).text ? (
+        // a row kind this build does not know (e.g. "notice" from a newer computer)
+        <AssistantMessage text={String((message as { text?: unknown }).text)} scope={scope} />
+      ) : null}
+      </RowBoundary>
     </Animated.View>
   );
 });

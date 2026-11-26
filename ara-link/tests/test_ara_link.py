@@ -92,6 +92,10 @@ class AraLinkTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name)
+        # tito's real «asleep» dialogs must not leak into the fake snapshot
+        self._paused = ara_link.PAUSED_PATH
+        ara_link.PAUSED_PATH = self.home / "ara-paused.json"
+        self.addCleanup(setattr, ara_link, "PAUSED_PATH", self._paused)
         for rel, body in SCRIPTS.items():
             path = self.home / rel
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -381,6 +385,27 @@ class FitTranscriptTest(unittest.TestCase):
         self.assertTrue(fitted["messages"][-1]["text"].endswith("(обрезано)"))
         small = {"messages": [{"role": "user", "text": "hi"}]}
         self.assertIs(ara_link.fit_transcript(small), small)
+
+
+class PhoneTranscriptTest(unittest.TestCase):
+    def test_only_shapes_the_phone_knows(self):
+        data = {"messages": [
+            {"role": "notice", "text": "Connection lost", "images": [], "ts": 1.0, "took": 0,
+             "act": {"kind": "error", "title": "Нет связи"}},
+            {"role": "notice", "text": "", "act": {}},
+            {"role": "steps"},
+            {"role": "steps", "items": [{"icon": "x", "text": None}]},
+            {"role": "user", "text": None, "images": ["/a.png", None]},
+            {"role": "assistant", "text": "ok", "sites": None},
+            "junk",
+        ]}
+        out = ara_link.phone_transcript(data)["messages"]
+        self.assertEqual([m["role"] for m in out], ["assistant", "steps", "user", "assistant"])
+        self.assertEqual(out[0]["text"], "**Нет связи**\n\nConnection lost")
+        self.assertNotIn("act", out[0])
+        self.assertEqual(out[1]["items"][0]["text"], "")
+        self.assertEqual(out[2], {"role": "user", "text": "", "images": ["/a.png"], "videos": []})
+        self.assertEqual(out[3]["sites"], [])
 
 
 if __name__ == "__main__":

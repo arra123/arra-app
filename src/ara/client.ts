@@ -7,6 +7,7 @@ import { syncWidgets } from '@/widgets/sync';
 // off: the server sends «agent finished» (see notifyFinished)
 const NOTIFY_ON_PHONE = false;
 
+import { cleanQuestion, cleanTranscript } from './sanitize';
 import type { Agent, AraState, DeviceId, FileScope, RemoteFile, Transcript } from './types';
 
 type Listener = () => void;
@@ -206,22 +207,25 @@ class AraClient {
         this.conversationListeners.forEach(listener => listener(msg));
         return;
       case 'ara.state':
-        this.notifyFinished(msg.agents || []);
+        this.notifyFinished(Array.isArray(msg.agents) ? msg.agents : []);
         this.setState({
           connected: true,
           loaded: true,
           // Idle seconds are transport diagnostics, not UI state. Keeping them
           // invalidated every message row on each unchanged host snapshot.
-          agents: (msg.agents || []).map(({ idle, ...agent }: any) => agent),
-          recent: msg.recent || [],
+          agents: (Array.isArray(msg.agents) ? msg.agents : [])
+            .filter((agent: any) => agent && typeof agent.key === 'string')
+            .map(({ idle, ...agent }: any) => ({ ...agent, question: agent.question ? cleanQuestion(agent.question) : agent.question })),
+          recent: (Array.isArray(msg.recent) ? msg.recent : []).filter((r: any) => r && typeof r.key === 'string'),
           devices: msg.devices || EMPTY.devices,
           limits: msg.limits || null,
         });
         return;
       case 'ara.transcript':
         if (msg.agentKey && msg.data) {
-          if (JSON.stringify(this.transcripts.get(msg.agentKey)) === JSON.stringify(msg.data)) return;
-          this.transcripts.set(msg.agentKey, msg.data);
+          const data = cleanTranscript(msg.data);
+          if (JSON.stringify(this.transcripts.get(msg.agentKey)) === JSON.stringify(data)) return;
+          this.transcripts.set(msg.agentKey, data);
           this.transcriptListeners.forEach((l) => l());
         }
         return;

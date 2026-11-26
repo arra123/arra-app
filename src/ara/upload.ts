@@ -1,6 +1,7 @@
 import { File } from 'expo-file-system';
 import { createUploadTask, FileSystemUploadType } from 'expo-file-system/legacy';
-import { Platform } from 'react-native';
+import { manipulateAsync, SaveFormat } from 'expo-image-manipulator';
+import { Image, Platform } from 'react-native';
 
 import { API_URL, getToken } from '@/lib/api';
 
@@ -32,19 +33,75 @@ export function localPhotoUri(path: string) {
 
 export type UploadProgress = (fraction: number) => void;
 
+/** Longest side of a photo sent to an agent: enough to read any screenshot, 5–10× fewer bytes than a 48 MP original. */
+const MAX_SIDE = 2560;
+const shrunk = new Map<string, Promise<LocalPhoto>>();
+
+/**
+ * A big photo is scaled down before it goes out (JPEG 0.85; PNG stays PNG so
+ * screenshots keep sharp text). The original stays on the phone and in the bubble.
+ * Anything that cannot be measured or scaled is sent as it is.
+ */
+export function shrinkPhoto(photo: LocalPhoto): Promise<LocalPhoto> {
+  if (Platform.OS === 'web' || !/^image\/(jpeg|jpg|png|heic|heif)$/i.test(photo.mime)) return Promise.resolve(photo);
+  let job = shrunk.get(photo.uri);
+  if (!job) {
+    job = (async () => {
+      try {
+        const { width, height } = await Image.getSize(photo.uri);
+        if (!width || !height || Math.max(width, height) <= MAX_SIDE) return photo;
+        const png = /png/i.test(photo.mime);
+        const resize = width >= height ? { width: MAX_SIDE } : { height: MAX_SIDE };
+        const out = await manipulateAsync(photo.uri, [{ resize }], { compress: 0.85, format: png ? SaveFormat.PNG : SaveFormat.JPEG });
+        const name = photo.name.replace(/\.[^.]+$/, '') + (png ? '.png' : '.jpg');
+        return { uri: out.uri, name, mime: png ? 'image/png' : 'image/jpeg' };
+      } catch {
+        return photo;
+      }
+    })();
+    shrunk.set(photo.uri, job);
+  }
+  return job;
+}
+
+/** No byte has moved for this long: the connection is dead, give up instead of waiting minutes. */
+const STALL_MS = 40_000;
+/** After the last byte the server still hands the file to the computer (ssh to the PC, HEIC → JPEG). */
+const DELIVER_MS = 120_000;
+
 async function viaUploadAsync(path: string, uri: string, mime: string, token: string | null, onProgress?: UploadProgress) {
+  let lastMove = Date.now();
+  let sentAll = false;
   const task = createUploadTask(`${API_URL}${path}`, uri, {
     httpMethod: 'POST',
     uploadType: FileSystemUploadType.MULTIPART,
     fieldName: 'file',
     mimeType: mime,
     headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-  }, onProgress ? ({ totalBytesSent, totalBytesExpectedToSend }) => {
-    if (totalBytesExpectedToSend > 0) onProgress(Math.min(1, totalBytesSent / totalBytesExpectedToSend));
-  } : undefined);
-  const res = await task.uploadAsync();
-  if (!res) throw new Error('Загрузка прервана');
-  return { status: res.status, body: res.body };
+  }, ({ totalBytesSent, totalBytesExpectedToSend }) => {
+    lastMove = Date.now();
+    if (totalBytesExpectedToSend > 0) {
+      sentAll = totalBytesSent >= totalBytesExpectedToSend;
+      onProgress?.(Math.min(1, totalBytesSent / totalBytesExpectedToSend));
+    }
+  });
+  let watchdog: ReturnType<typeof setInterval> | undefined;
+  const stalled = new Promise<never>((_, reject) => {
+    watchdog = setInterval(() => {
+      const quiet = Date.now() - lastMove;
+      if (quiet > (sentAll ? DELIVER_MS : STALL_MS)) {
+        task.cancelAsync().catch(() => {});
+        reject(new Error(sentAll ? 'Компьютер долго не принимает файл' : 'Загрузка зависла: нет связи'));
+      }
+    }, 2_000);
+  });
+  try {
+    const res = await Promise.race([task.uploadAsync(), stalled]);
+    if (!res) throw new Error('Загрузка прервана');
+    return { status: res.status, body: res.body };
+  } finally {
+    clearInterval(watchdog);
+  }
 }
 
 // Запасной путь: файл из expo-file-system — это Blob, его понимает fetch любого вида
@@ -81,10 +138,13 @@ async function upload<T>(path: string, uri: string, name: string, mime: string, 
       res = await withTimeout(attempt(), timeoutMs);
       break;
     } catch (e: any) {
-      reasons.push(String(e?.message || e).slice(0, 120));
+      const reason = String(e?.message || e).slice(0, 120);
+      reasons.push(reason);
+      // a dead connection is not fixed by sending the same bytes a second way: the queue retries later
+      if (/зависла|долго не принимает|не отвечает/i.test(reason)) break;
     }
   }
-  if (!res) throw new Error(`Нет связи с сервером: ${reasons.join(' / ')}`);
+  if (!res) throw new Error(reasons.length === 1 ? reasons[0] : `Нет связи с сервером: ${reasons.join(' / ')}`);
   let data: any = null;
   try {
     data = res.body ? JSON.parse(res.body) : null;
@@ -104,7 +164,8 @@ export async function uploadPhoto(photo: LocalPhoto, target: { agentKey: string 
   const query = 'agentKey' in target
     ? `agentKey=${encodeURIComponent(target.agentKey)}`
     : `device=${encodeURIComponent(target.device)}${target.chatId ? `&chatId=${encodeURIComponent(target.chatId)}` : ''}`;
-  const res = await upload<{ path: string }>(`/ara/upload?${query}`, photo.uri, photo.name, photo.mime, photo.mime.startsWith('video/') ? 600_000 : 180_000, onProgress);
+  const ready = await shrinkPhoto(photo);
+  const res = await upload<{ path: string }>(`/ara/upload?${query}`, ready.uri, ready.name, ready.mime, photo.mime.startsWith('video/') ? 600_000 : 180_000, onProgress);
   if (!photo.name.endsWith('.ara-review.json')) {
     localPhotoByPath.set(res.path, photo.uri);
     attachmentMime.set(res.path, photo.mime);

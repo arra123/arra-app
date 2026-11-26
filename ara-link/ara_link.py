@@ -89,6 +89,54 @@ def media_paths(text: str) -> set[str]:
     return set(PATH_RE.findall(text or ""))
 
 
+def _strs(value: Any) -> list[str]:
+    return [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
+
+
+def phone_message(m: Any) -> dict | None:
+    """A transcript row in the shapes the phone app knows: user, assistant, steps.
+
+    ara-transcript on the PC grows new kinds of rows (role "notice": errors,
+    /model and /context output…). The installed iPhone app renders any role it
+    does not know as a steps row and reads .items, which crashed it (06.11:
+    dialog «ГРАФ ЛАБ СТУДИО»). Unknown rows become assistant text here."""
+    if not isinstance(m, dict):
+        return None
+    role = m.get("role")
+    ts = m.get("ts") if isinstance(m.get("ts"), (int, float)) else None
+    if role == "steps":
+        items = [{**i, "text": i["text"] if isinstance(i.get("text"), str) else str(i.get("text") or "")}
+                 for i in (m.get("items") or []) if isinstance(i, dict)] if isinstance(m.get("items"), list) else []
+        if not items:
+            return None
+        out = {**m, "items": items}
+        if not isinstance(out.get("more"), (int, float)):
+            out.pop("more", None)
+        return out
+    text = m.get("text") if isinstance(m.get("text"), str) else ""
+    if role not in ("user", "assistant"):
+        act = m.get("act") if isinstance(m.get("act"), dict) else {}
+        title = act.get("title") if isinstance(act.get("title"), str) else ""
+        text = "\n\n".join(p for p in (f"**{title}**" if title else "", text.strip()) if p)
+        role = "assistant"
+        m = {"took": 0}
+    out = {"role": role, "text": text, "images": _strs(m.get("images")), "videos": _strs(m.get("videos"))}
+    if role == "assistant":
+        out["sites"] = _strs(m.get("sites"))
+        if isinstance(m.get("took"), (int, float)):
+            out["took"] = m["took"]
+    if ts is not None:
+        out["ts"] = ts
+    if not (out["text"] or out["images"] or out["videos"]):
+        return None
+    return out
+
+
+def phone_transcript(data: dict) -> dict:
+    messages = [p for p in (phone_message(m) for m in (data.get("messages") or [])) if p]
+    return {**data, "messages": messages}
+
+
 BLOCK_TINTS = ["#6fb6ff", "#3ccf7a", "#ff9f45", "#c08cff", "#ff7ac6", "#4fd1c5", "#f5c542"]
 
 
@@ -127,6 +175,85 @@ def annotate_blocks(live: list[dict], path: Path | None = None) -> None:
             color = free[max(0, auto.index(name) if name in auto else 0) % len(free)]
         item["blockColor"] = color[:9]
         item["blockFolded"] = f"{item.get('cwd') or ''}|{name}" in folded
+
+
+PAUSED_PATH = Path.home() / ".local/share/notch-island/ara-paused.json"
+SESSION_ID_RE = re.compile(r"^[0-9A-Za-z-]{8,80}$")
+
+
+def sleeping_term(session_id: str) -> int:
+    """23.11.2026: an asleep dialog has no terminal; the server and the phone need a number,
+    so it gets a stable negative one (real terminals are pids, always positive)."""
+    return -(int(hashlib.sha1(session_id.encode()).hexdigest()[:7], 16) + 1)
+
+
+def load_paused() -> list[dict]:
+    try:
+        data = json.loads(PAUSED_PATH.read_text())
+    except (OSError, ValueError):
+        return []
+    return [p for p in data if isinstance(p, dict) and SESSION_ID_RE.match(str(p.get("id") or ""))] if isinstance(data, list) else []
+
+
+def drop_paused(session_id: str) -> None:
+    """Same as tito's unpause(): the row leaves «asleep» (tito watches the file)."""
+    try:
+        data = json.loads(PAUSED_PATH.read_text())
+    except (OSError, ValueError):
+        return
+    if not isinstance(data, list):
+        return
+    kept = [p for p in data if not (isinstance(p, dict) and p.get("id") == session_id)]
+    if len(kept) == len(data):
+        return
+    with tempfile.NamedTemporaryFile(mode="w", dir=PAUSED_PATH.parent, delete=False) as file:
+        json.dump(kept, file, ensure_ascii=False)
+    os.replace(file.name, PAUSED_PATH)
+
+
+def add_sleeping(data: dict) -> dict[int, dict]:
+    """Asleep dialogs (ara-paused.json) join the live list where tito shows them:
+    in their folder, by tito's dialogOrder. Names as in ara-sessions: own = «laptop»."""
+    live = data.get("live") or []
+    have = {str(a.get("transcript") or "") for a in live}
+    sleeping: dict[int, dict] = {}
+    now = time.time()
+    for p in load_paused():
+        transcript = str(p.get("transcript") or "")
+        if transcript and transcript in have:
+            continue  # already awake again
+        term = sleeping_term(p["id"])
+        qwen = bool(p.get("qwen"))
+        live.append({
+            "device": "laptop", "agent": "codex" if p.get("agent") == "codex" else "claude",
+            "project": p.get("project") or "", "cwd": p.get("cwd") or "", "term": term,
+            "title": p.get("title") or "", "state": "old", "busy": False, "done": True, "said": "",
+            "idle": max(0, int(now - (p.get("at") or now * 1000) / 1000)), "transcript": transcript,
+            "icon": str(p.get("icon") or "").split("?")[0], "model": "qwen-local" if qwen else "",
+            "paused": True, "id": p["id"], "qwen": qwen,
+        })
+        sleeping[term] = p
+    if not sleeping:
+        return sleeping
+    try:
+        order = json.loads((Path.home() / ".local/share/notch-island/ara-ui.json").read_text()).get("dialogOrder") or []
+    except (OSError, ValueError, AttributeError):
+        order = []
+    place = {key: i for i, key in enumerate(order) if isinstance(key, str)}
+    ranked, last = [], -1.0
+    for i, item in enumerate(live):
+        key = f"{item.get('device') or 'laptop'}:{item.get('agent')}:{item.get('transcript') or item.get('term')}"
+        if key in place:
+            rank = float(place[key])
+        else:
+            rank = last + 1e-3 if not item.get("paused") else 1e9 + i
+        if not item.get("paused"):
+            last = rank
+        ranked.append((rank, i, item))
+    data["live"] = [item for _, _, item in sorted(ranked, key=lambda x: (x[0], x[1]))]
+    ids = {p["id"] for p in sleeping.values()}
+    data["recent"] = [r for r in data.get("recent") or [] if r.get("id") not in ids]
+    return sleeping
 
 
 def fit_transcript(data: dict) -> dict:
@@ -283,6 +410,7 @@ class AraLink:
 
     async def snapshot(self) -> dict:
         data = await self.run_json([self.script("sessions")], timeout=20, env=graphical_env())
+        self.sleeping = add_sleeping(data)
         live = data.get("live") or []
         try:
             mascots = json.loads((Path.home() / ".local/share/notch-island/ara-project-mascots.json").read_text())
@@ -440,7 +568,7 @@ class AraLink:
         data = await self.fetch_transcript(entry)
         if not isinstance(data, dict) or data.get("same"):
             return
-        data = fit_transcript(data)
+        data = fit_transcript(phone_transcript(data))
         # a model picked on the phone: the log still names the old one until the
         # agent answers again, and the phone showed the change being undone
         picked = getattr(self, "model_picked", {}).get(key)
@@ -596,14 +724,57 @@ class AraLink:
             text = (text + "\n\n" if text else "") + "\n".join(images)
         if not text:
             raise RuntimeError("Пустое сообщение")
+        asleep = self.asleep(agent)
+        if asleep:
+            await self.wake_asleep(asleep, text)
+            return {}
         delivery = await self.type_into(agent, text)
         if delivery.get("how") == "desktop":
             await self.confirm_submission(agent)
         self.wake.set()
         return {}
 
+    def asleep(self, agent: dict) -> dict | None:
+        """The asleep dialog this phone command is about (its negative term), if any."""
+        if agent.get("device") != self.device:
+            return None
+        try:
+            term = int(agent.get("term"))
+        except (TypeError, ValueError):
+            return None
+        return (getattr(self, "sleeping", None) or {}).get(term) if term < 0 else None
+
+    async def wake_asleep(self, entry: dict, text: str) -> None:
+        """A message to an asleep dialog: continue that session in a new terminal with the
+        message as its first prompt (tito's resume), and the row stops being asleep."""
+        sid = entry["id"]
+        directory = Path(entry.get("cwd") or "~").expanduser()
+        if not directory.is_dir():
+            raise RuntimeError(f"Папка не найдена: {directory}")
+        if entry.get("agent") == "codex":
+            command = self.cfg["launch"]["codex"]
+            if entry.get("qwen"):
+                command += " -m qwen-local --profile qwen-local -c model_reasoning_effort=low"
+            command += f" resume {sid}"
+        else:
+            command = self.cfg["launch"]["claude"] + f" --resume {sid}"
+        drop_paused(sid)
+        try:
+            await self.open_terminal(directory, command + " $ISLAND_TASK", text)
+        except Exception:
+            # back to sleep: the row must not vanish when the terminal did not open
+            paused = load_paused()
+            if not any(p.get("id") == sid for p in paused):
+                with tempfile.NamedTemporaryFile(mode="w", dir=PAUSED_PATH.parent, delete=False) as file:
+                    json.dump(paused + [entry], file, ensure_ascii=False)
+                os.replace(file.name, PAUSED_PATH)
+            raise
+        self.spawn(self.send_fresh_snapshot())
+
     async def cmd_stop(self, msg: dict) -> dict:
         agent = msg.get("agent") or {}
+        if self.asleep(agent):
+            return {}  # asleep: nothing runs
         term = str(agent.get("term"))
         if self.remote(agent.get("device")):
             argv = [self.script("pc"), "stop", term]
@@ -617,6 +788,11 @@ class AraLink:
     async def cmd_close(self, msg: dict) -> dict:
         """Закрыть терминал агента (окно kitty) — с телефона, по долгому нажатию."""
         agent = msg.get("agent") or {}
+        asleep = self.asleep(agent)
+        if asleep:
+            drop_paused(asleep["id"])  # tito's «Закрыть» of an asleep row: it goes to «Недавние»
+            self.spawn(self.send_fresh_snapshot())
+            return {}
         term = str(agent.get("term") or "")
         if not term.isdigit():
             raise RuntimeError("Нет терминала")
@@ -770,6 +946,10 @@ class AraLink:
             command += f" --model {shlex.quote(model)}"
         if task.strip():
             command += " $ISLAND_TASK"
+        await self.open_terminal(directory, command, task)
+        return {"device": self.device}
+
+    async def open_terminal(self, directory: Path, command: str, task: str) -> None:
         env = graphical_env()
         env["ISLAND_TASK"] = task
         listen = f"unix:{env['XDG_RUNTIME_DIR']}/codex-agent-{{kitty_pid}}"
@@ -1057,6 +1237,9 @@ class AraLink:
             cache = Path.home() / ".cache/notch-island/pc-status.json"
             cache.parent.mkdir(parents=True, exist_ok=True)
             data = {k: msg.get(k) for k in ("sessions", "recent", "devices", "offline")}
+            # 23.11: the other computer's asleep dialogs come with a negative term (for the phone);
+            # tito shows them itself from ara-pc paused, so they must not turn up twice
+            data["sessions"] = [a for a in data.get("sessions") or [] if not (isinstance(a, dict) and isinstance(a.get("term"), int) and a["term"] < 0)]
             for position, agent in enumerate(data.get("sessions") or []):
                 agent["place"] = position
             data["relay"] = True
